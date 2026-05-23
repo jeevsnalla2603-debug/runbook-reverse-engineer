@@ -1,0 +1,184 @@
+{
+  "service": "checkout-api",
+  "description": "Payment processing microservice handling ~65,000 transactions/day. Sits between the storefront and Stripe, manages cart state in Redis, writes order records to PostgreSQL. Runs on Kubernetes in GKE, 6–12 pods depending on time of day.",
+  "incidents": [
+    {
+      "id": "INC-001",
+      "title": "Memory pressure cascade triggers pod eviction loop during Black Friday ramp",
+      "date": "2023-11-24",
+      "duration": "2h 14m",
+      "impact": "~18% of checkout attempts failed with 503. Estimated $340k in abandoned carts. US-East region only.",
+      "severity": "SEV-1",
+      "tldr": "A traffic spike triggered OOM kills on checkout-api pods, which caused a cascade: evicted pods restarted and immediately allocated their full Redis connection pool (150 connections each), exhausting the Redis connection limit and causing subsequent pods to fail to start cleanly. The fix required rolling out a connection pool size reduction and adding a pre-warm delay.",
+      "root_cause": "Each pod's Redis client initialized a fixed pool of 150 connections on startup. Under normal load (8 pods), that's 1,200 connections — within the Redis instance limit of 2,000. When traffic spiked, HPA scaled to 14 pods before memory pressure caused 6 of those to OOM-kill. The rapid restart loop (evict → restart → allocate 150 connections → OOM again) created a thundering herd against Redis, pushing active connections to 2,400 and causing ECONNREFUSED for all new pods.",
+      "contributing_factors": [
+        "Fixed connection pool size not adjusted when replica count increased",
+        "Redis max connection limit not monitored (no alert on redis_connected_clients > 1800)",
+        "Pod memory limits set to 512Mi but p99 memory under load was 480Mi — no headroom",
+        "HPA scale-up policy too aggressive: allowed 4 new pods per 60s window"
+      ],
+      "timeline": [
+        { "time": "08:42 UTC", "event": "HPA begins scaling from 8 to 12 pods as Black Friday traffic ramps" },
+        { "time": "08:51 UTC", "event": "First OOM kill: checkout-api-7d9f4b-xk2pl. Pod restarts immediately." },
+        { "time": "08:53 UTC", "event": "Three more pods OOM-killed. Redis connected_clients spikes to 1,847." },
+        { "time": "08:54 UTC", "event": "PagerDuty fires: checkout-api 5xx rate > 5% for 2 minutes. On-call paged." },
+        { "time": "09:01 UTC", "event": "On-call engineer checks Grafana. p99 latency 4.8s, error rate 18%. Sees repeated CrashLoopBackOff in kubectl." },
+        { "time": "09:04 UTC", "event": "kubectl logs show ECONNREFUSED from Redis client on startup." },
+        { "time": "09:08 UTC", "event": "Redis dashboard shows 2,340 connected clients. Max is 2,000. New connections rejected." },
+        { "time": "09:15 UTC", "event": "Team decides to reduce replica count to 6 to relieve Redis pressure." },
+        { "time": "09:22 UTC", "event": "Redis connections drop to 900. Pods stabilize. Error rate begins falling." },
+        { "time": "09:38 UTC", "event": "REDIS_MAX_CONNECTIONS env var patched to 50 per pod. Gradual scale-back to 10 pods." },
+        { "time": "10:56 UTC", "event": "All metrics nominal. Incident resolved." }
+      ],
+      "action_items": [
+        "Implement dynamic connection pool sizing: max_connections = floor(redis_limit * 0.7 / replica_count)",
+        "Alert on redis_connected_clients > 75% of max (fires at 1,500)",
+        "Increase pod memory limit to 768Mi and set request to 384Mi",
+        "Add HPA scale-up stabilization window of 120s"
+      ],
+      "body": "## INC-001 Postmortem: Memory Pressure Cascade — checkout-api, 2023-11-24\n\n### Summary\n\nOn Black Friday morning at 08:42 UTC, checkout-api's Horizontal Pod Autoscaler began scaling the deployment from 8 to 12 replicas in response to rising traffic. Between 08:51 and 08:54 UTC, six pods were OOM-killed in rapid succession. Each killed pod restarted immediately and attempted to initialize its Redis connection pool — a fixed pool of 150 connections per pod — before the service was ready to accept traffic. With 14 pods simultaneously competing for connections against a Redis instance with a hard limit of 2,000, the connected client count hit 2,340 and new connections were refused with `ECONNREFUSED`. Pods entering CrashLoopBackOff produced a thundering herd that prevented recovery for over an hour.\n\n### Detection\n\nPagerDuty alerted at 08:54 UTC on the `checkout_5xx_rate > 0.05 for 2m` rule. The on-call engineer was on within 7 minutes. Initial triage showed p99 latency at 4.8s in the Grafana \"checkout-api SLOs\" dashboard and an 18% error rate on the `POST /v1/orders` endpoint. `kubectl get pods -n checkout` showed 4 pods in `CrashLoopBackOff` with restart counts incrementing every ~90 seconds.\n\n### Investigation\n\n```\n$ kubectl logs checkout-api-7d9f4b-xk2pl -n checkout --previous\nError: Redis connection refused at 10.128.0.45:6379\n    at RedisClient._createSocket (/app/node_modules/redis/lib/createClient.js:52)\n    at new RedisClient (/app/node_modules/redis/lib/createClient.js:28)\nFATAL: could not initialize connection pool after 3 attempts. Exiting.\n```\n\nThe Redis dashboard (Grafana panel: \"Redis — Connected Clients\") showed `redis_connected_clients` at 2,340 with a hard ceiling of 2,000. This was the smoking gun. The team cross-referenced pod count (14 at peak) × pool size (150) = 2,100 theoretical connections — exceeding the limit even without evicted-pod connections in TIME_WAIT.\n\nMemory analysis from Prometheus: `container_memory_usage_bytes{pod=~\"checkout-api.*\"}` showed pods consistently running at 470–495Mi against a 512Mi limit, leaving virtually no headroom for traffic spikes.\n\n### Resolution\n\nThe immediate fix was scaling down to 6 replicas (900 connections, within safe range), which allowed the remaining pods to stabilize. The team then deployed a one-line patch to `REDIS_MAX_CONNECTIONS=50`, brought replicas back to 10, and confirmed metrics returned to baseline by 10:56 UTC.\n\n### Lessons\n\nThe connection pool size was set during initial service setup when the max replica count was 8. Nobody revisited it when HPA was reconfigured to allow 16 replicas. There was no alert on Redis connection saturation — we were flying blind. The 512Mi memory limit was set from a benchmark done 8 months ago and hadn't been revisited as the service's dependency graph grew."
+    },
+    {
+      "id": "INC-002",
+      "title": "LaunchDarkly flag enables strict currency validation globally, breaking non-USD checkouts",
+      "date": "2023-12-07",
+      "duration": "47m",
+      "impact": "100% failure rate on EUR, GBP, CAD checkouts for 47 minutes. ~4,200 failed transactions. No impact on USD.",
+      "severity": "SEV-2",
+      "tldr": "A feature flag intended to enable strict ISO 4217 currency validation for a pilot group of US users was accidentally targeted to 'All Users' instead of the 'us-pilot' segment. The validation rejected all non-USD currency codes as malformed. Rollback via LaunchDarkly took 3 minutes once identified.",
+      "root_cause": "Engineer copied an existing flag configuration in LaunchDarkly and updated the rule logic but did not update the targeting. The flag shipped with targeting set to 100% of 'All Users'. CI did not run integration tests against non-USD checkout flows because the test environment only seeds USD orders.",
+      "contributing_factors": [
+        "LaunchDarkly flag review process only checked rule logic, not targeting scope",
+        "Integration test suite lacked non-USD checkout test cases",
+        "No canary deployment — flag went live at 100% immediately",
+        "Alert threshold for per-currency error rates was not configured (only aggregate error rate was monitored)"
+      ],
+      "timeline": [
+        { "time": "14:03 UTC", "event": "Feature flag strict-currency-validation enabled by engineer post-merge" },
+        { "time": "14:03 UTC", "event": "EUR/GBP/CAD checkouts begin failing with 422 Unprocessable Entity" },
+        { "time": "14:09 UTC", "event": "Aggregate error rate stays below 5% threshold (USD volume masks non-USD failures)" },
+        { "time": "14:31 UTC", "event": "Customer support ticket volume spikes. EU support team escalates to engineering." },
+        { "time": "14:38 UTC", "event": "On-call engineer begins investigation. Aggregate error rate 3.2% — no alert fired." },
+        { "time": "14:41 UTC", "event": "Engineer queries error logs, sees pattern: all 422s contain 'Invalid currency code: EUR'" },
+        { "time": "14:44 UTC", "event": "LaunchDarkly audit log shows strict-currency-validation flag enabled 41 minutes prior" },
+        { "time": "14:47 UTC", "event": "Flag disabled in LaunchDarkly. EUR/GBP/CAD checkouts recover within 30 seconds." },
+        { "time": "14:50 UTC", "event": "Incident resolved. Retries from Stripe webhooks recover most in-flight transactions." }
+      ],
+      "action_items": [
+        "Add per-currency error rate alerts: fire if error_rate{currency!='USD'} > 10% for 3m",
+        "Require flag review checklist including targeting scope sign-off",
+        "Seed integration tests with EUR, GBP, CAD, JPY checkout flows",
+        "All new flags default to 0% rollout, require explicit promotion to >0%"
+      ],
+      "body": "## INC-002 Postmortem: LaunchDarkly Flag Targets All Users — checkout-api, 2023-12-07\n\n### Summary\n\nAt 14:03 UTC on December 7th, a feature flag (`strict-currency-validation`) was enabled to roll out stricter ISO 4217 currency code validation. The flag was intended for a US pilot segment but was targeted to 100% of all users due to a copy-paste error in the LaunchDarkly configuration. The validation logic rejected any currency code not in a hardcoded USD-specific allowlist, causing 100% of EUR, GBP, and CAD checkout attempts to fail with `422 Unprocessable Entity` for 47 minutes.\n\n### Why It Wasn't Caught Earlier\n\nThe aggregate checkout error rate peaked at 3.2% — well below the 5% alert threshold — because USD transactions (which represent ~73% of volume) were unaffected. The incident was identified through customer support escalation from the EU team, not monitoring.\n\n### Investigation\n\nThe on-call engineer queried Loki for error logs:\n\n```\n{app=\"checkout-api\"} |= \"422\" | json | line_format \"{{.msg}}\"\n\n[14:03:12] Invalid currency code: EUR — expected one of [USD]\n[14:03:14] Invalid currency code: GBP — expected one of [USD]\n[14:03:19] Invalid currency code: EUR — expected one of [USD]\n```\n\nThe error pattern was consistent: all 422s referenced non-USD currency codes. Cross-referencing with the LaunchDarkly audit log immediately surfaced the `strict-currency-validation` flag enabled at 14:03 UTC.\n\n### Resolution\n\nThe flag was disabled in LaunchDarkly at 14:47 UTC. Recovery was immediate — within 30 seconds, non-USD error rates returned to baseline. Stripe's webhook retry mechanism recovered the majority of in-flight transactions that had failed during the window.\n\n### Lessons\n\nFeature flag review focused on code correctness, not deployment targeting. There is no standard checklist for flag configuration review. The monitoring gap — per-currency error rate — meant a complete outage for non-USD users was invisible to on-call until customer reports surfaced it. Any future flag that touches payment validation must default to 0% rollout."
+    },
+    {
+      "id": "INC-003",
+      "title": "Stripe webhook delivery failures cause order state divergence for 3h 22m",
+      "date": "2024-01-18",
+      "duration": "3h 22m",
+      "impact": "Orders completed payment but status stuck in 'pending' for 3h 22m. ~9,800 affected orders required manual reconciliation. No revenue loss, but significant CS load.",
+      "severity": "SEV-2",
+      "tldr": "Stripe experienced a webhook delivery degradation affecting EU endpoints between 11:47 and 15:09 UTC. checkout-api's order status transitions depend on receiving `payment_intent.succeeded` webhooks — without them, orders remained in 'pending' indefinitely. Our webhook processing queue backed up to 47,000 events. Manual replay via Stripe Dashboard resolved most orders, with the remainder reconciled by a backfill script.",
+      "root_cause": "checkout-api has no fallback polling mechanism for Stripe payment status — it is entirely webhook-driven. When webhooks stopped arriving, there was no circuit that would detect the outage and switch to polling the Stripe API directly.",
+      "contributing_factors": [
+        "Webhook-only architecture with no fallback polling",
+        "Stripe status page check not part of on-call runbook",
+        "Webhook queue depth not monitored (no alert on queue_depth > 1000)",
+        "Memory usage of webhook processor pods increased as queue backed up — approached OOM boundary"
+      ],
+      "timeline": [
+        { "time": "11:47 UTC", "event": "Stripe begins experiencing webhook delivery issues for EU-region endpoints (per Stripe status page)" },
+        { "time": "11:52 UTC", "event": "checkout-api webhook queue depth begins rising (unmonitored)" },
+        { "time": "12:09 UTC", "event": "Customer support begins receiving complaints: 'order stuck on processing'" },
+        { "time": "12:31 UTC", "event": "PagerDuty alert: order_pending_rate > 40% for 10m" },
+        { "time": "12:38 UTC", "event": "On-call begins investigation. checkout-api pods healthy, no errors in application logs." },
+        { "time": "12:44 UTC", "event": "Webhook processor pod memory rising: 310Mi → 420Mi as queue backs up" },
+        { "time": "12:51 UTC", "event": "Engineer checks Stripe Dashboard — sees 'Webhook Delivery Degraded' status for EU" },
+        { "time": "13:04 UTC", "event": "Decision made to not page Stripe (Stripe already working on it per status page)" },
+        { "time": "15:09 UTC", "event": "Stripe resolves webhook delivery issue. Queue begins draining." },
+        { "time": "15:31 UTC", "event": "Queue depth back to normal. ~1,200 orders did not receive retried webhooks — manual replay needed." },
+        { "time": "17:09 UTC", "event": "Backfill script reconciles remaining orders. Incident resolved." }
+      ],
+      "action_items": [
+        "Implement Stripe polling fallback: if order remains 'pending' > 5m, poll Stripe API for payment status",
+        "Alert on webhook queue depth > 5,000",
+        "Add Stripe status page check to on-call runbook",
+        "Monitor webhook processor pod memory separately with tighter bounds"
+      ],
+      "body": "## INC-003 Postmortem: Stripe Webhook Outage — checkout-api, 2024-01-18\n\n### Summary\n\nFrom 11:47 to 15:09 UTC, Stripe experienced degraded webhook delivery to EU-region endpoints. checkout-api is architected as a purely webhook-driven system for payment status transitions: when a customer completes payment, Stripe sends a `payment_intent.succeeded` webhook which triggers order fulfillment. Without webhook delivery, 9,800 orders completed payment but remained stuck in `pending` state for over three hours.\n\n### Architecture Context\n\nThe webhook-only design was a deliberate choice at service inception to simplify the state machine — polling was considered \"belt and suspenders\" that added complexity. This incident reveals that in a system where correct state depends on an external event, the absence of a fallback mechanism converts a vendor incident into a customer-facing outage.\n\n### Detection\n\nOur monitoring caught the symptom, not the cause. `order_pending_rate` spiked above 40% at 12:31 UTC — 44 minutes after the Stripe issue began. There was no alert for webhook queue depth, which would have fired much earlier.\n\n### Investigation\n\nApplication pods were healthy. Loki showed no errors — the webhook processor was running but had nothing to process. The queue depth metric (available in the RabbitMQ dashboard but not alerted) showed 47,000 queued messages at peak.\n\nThe memory trend on webhook processor pods was a secondary signal: `container_memory_usage_bytes{pod=~\"checkout-webhook-.*\"}` climbed from 310Mi to 420Mi as the queue accumulated. This was approaching the 512Mi limit — the same boundary that caused INC-001.\n\nChecking the Stripe Dashboard directly revealed the degraded status. This step was not in the runbook.\n\n### Resolution\n\nOnce Stripe resolved the delivery issue, the queue drained over ~22 minutes. ~1,200 orders had exceeded Stripe's retry window and required manual replay via the Stripe Dashboard event replay tool. A backfill Python script cross-referenced order IDs with Stripe payment intent states and applied status transitions directly, completing at 17:09 UTC.\n\n### Lessons\n\nExternal dependency failures that manifest as silence (no errors, just missing events) are harder to detect than failures that produce noise. Our monitoring was tuned for checkout-api problems, not upstream problems. The Stripe status page is the authoritative source for Stripe health and should be the second check after ruling out internal issues."
+    },
+    {
+      "id": "INC-004",
+      "title": "Expiring mTLS certificate causes connection pool exhaustion over 6-day slow burn",
+      "date": "2024-03-14",
+      "duration": "6d slow burn, 1h 12m acute phase",
+      "impact": "Gradual latency increase over 6 days (p99 checkout latency 340ms → 2.1s). Acute phase: 23% error rate for 1h 12m when certificate expired fully. ~6,200 failed transactions.",
+      "severity": "SEV-2 (acute), SEV-3 (slow burn)",
+      "tldr": "The mTLS certificate between checkout-api and the internal inventory service expired. As it approached expiry, TLS handshake retries increased connection acquisition time, causing the PostgreSQL connection pool to back up (connections held longer, pool exhausted sooner). When the cert expired fully, all inventory service calls failed, causing checkout to fail. Root cause was no certificate expiry monitoring.",
+      "root_cause": "The mTLS certificate for the checkout-api → inventory-service communication path expired at 03:14 UTC on March 14th. In the 6 days prior, the certificate's validity narrowing caused intermittent TLS handshake failures that were retried transparently by the gRPC client, each retry holding a PostgreSQL connection open longer than normal. Pool size was 20 connections per pod; as hold time increased, pool exhaustion became common under moderate load.",
+      "contributing_factors": [
+        "No certificate expiry monitoring or alerting",
+        "PostgreSQL connection pool too small (20 per pod) for degraded conditions",
+        "gRPC retry policy masked TLS errors from application metrics",
+        "p99 latency alert threshold set to 2.5s — below the 2.1s peak during slow burn, so no alert fired"
+      ],
+      "timeline": [
+        { "time": "2024-03-08 ~11:00 UTC", "event": "Cert enters 7-day expiry window. TLS handshakes begin occasionally retrying." },
+        { "time": "2024-03-10", "event": "p99 checkout latency crosses 500ms (baseline: 340ms). No alert." },
+        { "time": "2024-03-12", "event": "p99 latency at 1.1s. Two customer complaints logged as intermittent." },
+        { "time": "2024-03-14 03:14 UTC", "event": "Certificate expires fully. All inventory service gRPC calls fail." },
+        { "time": "2024-03-14 03:21 UTC", "event": "PagerDuty: checkout 5xx rate > 10% for 3m" },
+        { "time": "2024-03-14 03:29 UTC", "event": "On-call investigates. Sees: pool exhausted errors in logs, inventory gRPC timeouts." },
+        { "time": "2024-03-14 03:41 UTC", "event": "TLS error surfaced: 'certificate has expired' in gRPC debug logs" },
+        { "time": "2024-03-14 04:04 UTC", "event": "New certificate rotated via cert-manager. Connections recover." },
+        { "time": "2024-03-14 04:26 UTC", "event": "p99 latency returns to 340ms baseline. Incident resolved." }
+      ],
+      "action_items": [
+        "Deploy cert-manager ClusterIssuer with auto-renewal at 30 days before expiry",
+        "Alert on certificate expiry < 14 days for all service mesh certs",
+        "Increase PostgreSQL connection pool to 40 per pod",
+        "Lower p99 latency alert threshold to 800ms to catch slow burns"
+      ],
+      "body": "## INC-004 Postmortem: mTLS Certificate Expiry — checkout-api, 2024-03-14\n\n### Summary\n\nAn mTLS certificate governing communication between checkout-api and the internal inventory service expired at 03:14 UTC on March 14th. The expiry was not a sudden event: in the 6 days prior, the certificate's approaching expiry caused intermittent TLS handshake retries, each adding latency to inventory lookups. Because inventory lookups are on the synchronous checkout path, increased latency held PostgreSQL connections open longer, gradually exhausting the connection pool. When the certificate expired fully, all inventory calls failed and checkout error rates spiked to 23%.\n\n### The Slow Burn Phase (March 8–14)\n\nThe slow degradation is the more interesting failure mode. p99 checkout latency climbed from a 340ms baseline to 2.1s over six days — a 6× increase — without triggering any alert. Our latency alert threshold was set at 2.5s, which the service never breached until the acute phase.\n\nThe gRPC retry policy was the masking mechanism: when a TLS handshake failed, the gRPC client silently retried with exponential backoff. From the application's perspective, the call succeeded — just slowly. This turned a hard error into a soft latency increase.\n\n### PostgreSQL Connection Pool as the Transmission Medium\n\nThe connection between TLS retries and PostgreSQL pool exhaustion is non-obvious. checkout-api's checkout flow:\n1. Acquire PostgreSQL connection\n2. Call inventory service (gRPC) — now slow due to TLS retries\n3. Write order record to PostgreSQL\n4. Release connection\n\nStep 2 was taking 400–900ms instead of 40ms. With 20 connections per pod and 8 pods, the total pool was 160 connections. Under normal load this was adequate. Under the degraded condition, each connection was held 2–8× longer, so the effective throughput of the pool dropped proportionally.\n\n```\n$ kubectl logs checkout-api-5f7c9-mmn2k -n checkout | grep 'pool'\ntoo many connections: pool exhausted, waiting 2000ms\ntoo many connections: pool exhausted, waiting 2000ms (request timed out)\n```\n\n### Resolution\n\nOnce the TLS error was identified in gRPC debug logs (enabled with `GRPC_VERBOSITY=debug`), the team used cert-manager to issue a new certificate for the service mesh path. Connections recovered within ~3 minutes of the new cert being applied.\n\n### Lessons\n\nCertificate lifecycle management should be entirely automated — manual rotation is a time bomb. The pattern of a slow-burn latency increase before an acute failure is a known failure mode in connection-pool-constrained systems, and our monitoring was not sensitive enough to catch it. Two separate resource constraints (TLS handshake time and PostgreSQL pool depth) compounded in a way that neither individual alert would have caught."
+    },
+    {
+      "id": "INC-005",
+      "title": "Database lock contention under flash sale traffic spike causes cascading timeout failures",
+      "date": "2024-05-23",
+      "duration": "38m",
+      "impact": "67% error rate at peak for 38 minutes during a scheduled flash sale. ~11,000 failed transactions. Revenue impact ~$520k.",
+      "severity": "SEV-1",
+      "tldr": "A flash sale drove 8× normal traffic to the checkout service. An unindexed query in the order creation path acquired row-level locks that weren't released until the full transaction committed. Under high concurrency, lock wait times cascaded: requests queued, connection pool exhausted, timeouts propagated upward as 500s. Adding the missing index and temporarily reducing transaction isolation level resolved the acute phase.",
+      "root_cause": "The `INSERT INTO order_items SELECT ... FROM inventory WHERE sku_id = $1 AND warehouse_id = $2` query lacked a composite index on (sku_id, warehouse_id). Under normal load, this was a full-table-scan taking ~4ms — acceptable. Under 8× load, multiple transactions competed for row locks on the same inventory rows, with each sequential scan taking 80–300ms, causing lock waits to stack.",
+      "contributing_factors": [
+        "Missing composite index on inventory(sku_id, warehouse_id)",
+        "Transaction isolation set to SERIALIZABLE — most restrictive, maximum lock contention",
+        "No load testing at 8× baseline traffic levels",
+        "Flash sale traffic pattern not communicated to SRE team in advance"
+      ],
+      "timeline": [
+        { "time": "12:00 UTC", "event": "Flash sale begins. Traffic at 8× normal (52,000 req/min vs 6,500 baseline)" },
+        { "time": "12:02 UTC", "event": "PostgreSQL lock_waits counter begins climbing. avg_query_duration: 4ms → 340ms" },
+        { "time": "12:04 UTC", "event": "checkout-api connection pool exhausted across all pods" },
+        { "time": "12:05 UTC", "event": "PagerDuty: checkout 5xx rate > 30% for 1m (SEV-1 threshold)" },
+        { "time": "12:07 UTC", "event": "On-call pulls Grafana dashboard. p99 latency: 14.2s. Pool exhausted errors in logs." },
+        { "time": "12:11 UTC", "event": "PostgreSQL SHOW ACTIVITY run — sees 340 queries in lock_wait state" },
+        { "time": "12:14 UTC", "event": "pg_stat_statements reveals: full sequential scan on inventory for order_items insert" },
+        { "time": "12:18 UTC", "event": "Decision: create index CONCURRENTLY and temporarily relax isolation to READ COMMITTED" },
+        { "time": "12:19 UTC", "event": "SET default_transaction_isolation = 'read committed' applied at session level for new connections" },
+        { "time": "12:22 UTC", "event": "Lock wait queue begins draining. Error rate falls from 67% to 12%." },
+        { "time": "12:31 UTC", "event": "CREATE INDEX CONCURRENTLY completes. Error rate drops to 0.4% baseline." },
+        { "time": "12:38 UTC", "event": "Isolation restored to SERIALIZABLE after index in place. Metrics nominal." }
+      ],
+      "action_items": [
+        "Add composite index on inventory(sku_id, warehouse_id)",
+        "Establish traffic spike communication protocol with marketing/product",
+        "Run quarterly load tests at 10× baseline",
+        "Alert on PostgreSQL lock_wait_count > 50 for 1m",
+        "Evaluate whether SERIALIZABLE isolation is necessary — READ COMMITTED may suffice"
+      ],
+      "body": "## INC-005 Postmortem: Database Lock Contention — checkout-api, 2024-05-23\n\n### Summary\n\nA scheduled flash sale at 12:00 UTC drove checkout traffic to 8× baseline levels. An unindexed query in the order creation transaction caused full table scans on the inventory table, which acquired row-level locks held for the duration of each transaction. Under high concurrency, lock waits stacked: 340 queries queued for locks within 4 minutes, exhausting the PostgreSQL connection pool, causing timeouts that propagated as 500 errors at 67% rate. The incident was mitigated by temporarily relaxing transaction isolation and resolved by adding the missing index.\n\n### The Database Under Normal vs High Load\n\nThe query:\n```sql\nINSERT INTO order_items (order_id, sku_id, quantity, price)\nSELECT $1, sku_id, $2, price \nFROM inventory \nWHERE sku_id = $3 AND warehouse_id = $4\nFOR UPDATE;\n```\n\nWithout a composite index on `(sku_id, warehouse_id)`, PostgreSQL performs a sequential scan of the inventory table (~280,000 rows) per call. Under normal load (6,500 req/min), these scans averaged 4ms and serialization was not a bottleneck. Under 52,000 req/min with `SERIALIZABLE` isolation, each scan held locks while others waited. Lock wait time grew geometrically as queue depth increased.\n\n### Detection and Investigation\n\nThe PagerDuty alert fired 5 minutes after the sale began. The Grafana \"checkout-api SLOs\" dashboard showed p99 latency at 14.2s and connection pool exhaustion across all pods. The Grafana \"PostgreSQL — Lock Waits\" panel (which exists but is not on the primary dashboard) showed `pg_stat_activity` lock_wait count at 340.\n\n```sql\n-- Run during incident to identify the culprit query\nSELECT query, calls, mean_exec_time, rows \nFROM pg_stat_statements \nORDER BY mean_exec_time DESC \nLIMIT 5;\n\n-- Result:\n-- INSERT INTO order_items ... SELECT ... FROM inventory WHERE sku_id=... | 8421 calls | 287ms avg | ...\n```\n\n`EXPLAIN ANALYZE` confirmed the sequential scan:\n```\nSeq Scan on inventory  (cost=0.00..6842.00 rows=1 width=48) (actual time=283.421..283.428 rows=1 loops=1)\n  Filter: ((sku_id = $3) AND (warehouse_id = $4))\n  Rows Removed by Filter: 279999\n```\n\n### Resolution\n\nThe team applied two changes simultaneously:\n1. `SET default_transaction_isolation = 'read committed'` for new connections, reducing lock scope\n2. `CREATE INDEX CONCURRENTLY idx_inventory_sku_warehouse ON inventory(sku_id, warehouse_id)` — took 13 minutes to build without blocking writes\n\nThe isolation change had immediate effect; the index made it permanent. After both were in place, `SERIALIZABLE` was restored and query time returned to sub-5ms.\n\n### Lessons\n\nThe SRE team was not informed of the flash sale in advance. A heads-up would have triggered a load test that would have caught the missing index. The PostgreSQL lock wait dashboard existed but was not linked from the primary checkout-api runbook, so the on-call engineer took 7 minutes to navigate to it. Operational visibility into database health needs to be part of the primary on-call view."
+    }
+  ]
+}
