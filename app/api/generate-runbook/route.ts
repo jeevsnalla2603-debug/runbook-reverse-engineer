@@ -11,7 +11,15 @@ function sseEvent(data: unknown): string {
 }
 
 export async function POST(request: Request) {
-  const { incidents } = (await request.json()) as { incidents: Incident[] }
+  const payload = await request.json().catch(() => null)
+  const incidents: Incident[] = payload?.incidents
+  if (!Array.isArray(incidents) || !incidents.length || incidents.length > 30 ||
+      incidents.some(item => !item || typeof item.id !== 'string' || !item.id.trim() ||
+        typeof item.title !== 'string' || !Array.isArray(item.timeline)) ||
+      new Set(incidents.map(item => item.id)).size !== incidents.length ||
+      JSON.stringify(incidents).length > 150_000) {
+    return Response.json({ error: 'Supply 1–30 incidents with unique IDs and timelines.' }, { status: 400 })
+  }
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -24,9 +32,9 @@ export async function POST(request: Request) {
           const totalSteps = 9
           for (let i = 0; i < totalSteps; i++) {
             send({ type: 'step', stepIndex: i })
-            await new Promise((r) => setTimeout(r, 600))
+            await new Promise((r) => setTimeout(r, 180))
           }
-          send({ type: 'done', runbook: MOCK_RUNBOOK })
+          send({ type: 'done', runbook: validateRunbook(MOCK_RUNBOOK, incidents.map(item => item.id)) })
           controller.close()
           return
         }
@@ -100,7 +108,9 @@ export async function POST(request: Request) {
       } catch (err) {
         send({
           type: 'error',
-          message: err instanceof Error ? err.message : 'Unknown error',
+          message: err instanceof Error && err.message.startsWith('Invalid generated runbook:')
+            ? err.message
+            : 'Could not generate a runbook. Retry or open the sample runbook.',
         })
         controller.close()
       }
@@ -109,7 +119,8 @@ export async function POST(request: Request) {
 
   return new Response(stream, {
     headers: {
-      'Content-Type': 'text/event-stream',
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'X-Runbook-Mode': DEMO_MODE ? 'sample' : 'live',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     },
