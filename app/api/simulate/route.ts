@@ -17,7 +17,12 @@ interface RequestBody {
 }
 
 export async function POST(request: Request) {
-  const { incident, runbook, history, action } = (await request.json()) as RequestBody
+  const body = await request.json().catch(() => null) as RequestBody | null
+  if (!body?.incident?.id || !body.runbook?.service || !Array.isArray(body.history) ||
+      (body.action !== null && (typeof body.action !== 'string' || !body.action.trim() || body.action.length > 2000))) {
+    return Response.json({ error: 'Invalid drill request.' }, { status: 400 })
+  }
+  const { incident, runbook, history, action } = body
 
   // Initialize: return the alert and first set of suggested actions
   if (action === null) {
@@ -31,12 +36,13 @@ export async function POST(request: Request) {
       } satisfies SimulationResponse)
     }
 
+    const alert = [incident.severity, runbook.service, incident.impact].join(' · ')
     // Live mode: generate initial actions from the runbook context
     const client = getClient()
     const prompt = `You are starting an on-call drill simulation for the "${runbook.service}" service.
 
 The engineer is about to receive this alert:
-"${MOCK_DRILL_ALERT}"
+"${alert}"
 
 Based on this runbook summary: ${runbook.summary}
 
@@ -54,7 +60,7 @@ Return ONLY JSON: { "suggested_actions": ["action 1", "action 2", "action 3", "a
     const parsed = JSON.parse(text.match(/\{[\s\S]*\}/)?.[0] ?? '{}')
 
     return Response.json({
-      observation: MOCK_DRILL_ALERT,
+      observation: alert,
       is_resolved: false,
       is_on_track: true,
       hint: null,
@@ -64,7 +70,8 @@ Return ONLY JSON: { "suggested_actions": ["action 1", "action 2", "action 3", "a
 
   // Demo mode: look up pre-baked response
   if (DEMO_MODE) {
-    const mockResponse = MOCK_SIMULATION_TURNS[action]
+    const mockResponse = Object.prototype.hasOwnProperty.call(MOCK_SIMULATION_TURNS, action)
+      ? MOCK_SIMULATION_TURNS[action] : undefined
     if (mockResponse) {
       return Response.json(mockResponse)
     }
@@ -96,7 +103,7 @@ Return ONLY JSON: { "suggested_actions": ["action 1", "action 2", "action 3", "a
     messages: [{ role: 'user', content: prompt }],
   })
 
-  const text = response.content[0].type === 'text' ? response.content[0].text : '{}'
+  const text = response.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
   const jsonMatch = text.match(/\{[\s\S]*\}/)
   if (!jsonMatch) {
     return Response.json({ error: 'Invalid model response' }, { status: 500 })

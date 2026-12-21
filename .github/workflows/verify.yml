@@ -1,0 +1,33 @@
+name: Verify
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+      - name: Test the production demo in Chrome
+        run: |
+          mkdir -p "$RUNNER_TEMP/demo"
+          npm install --prefix "$RUNNER_TEMP/demo" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+          cp tests/walkthrough.mjs "$RUNNER_TEMP/demo/"
+          ./node_modules/.bin/next start -H 127.0.0.1 -p 3100 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --retry 12 --retry-delay 1 --retry-connrefused -fsS http://127.0.0.1:3100/ > /dev/null
+          node "$RUNNER_TEMP/demo/walkthrough.mjs"

@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { readRunbook } from '@/lib/read-runbook'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import IncidentCard from '@/components/ingest/IncidentCard'
@@ -17,13 +18,14 @@ const GENERATION_STEPS = [
   'Extracting failure patterns and recurrence weights',
   'Identifying convergent investigation paths',
   'Building decision tree with citations',
-  'Validating node specificity and actionability',
+  'Checking graph links and incident citations',
 ]
 
 type StepStatus = 'pending' | 'active' | 'done'
 
 export default function IngestPage() {
   const router = useRouter()
+  const [sample, setSample] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [stepStatuses, setStepStatuses] = useState<StepStatus[]>(
     GENERATION_STEPS.map(() => 'pending')
@@ -39,6 +41,7 @@ export default function IngestPage() {
 
     try {
       const response = await fetch('/api/generate-runbook', {
+        signal: AbortSignal.timeout(120000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ incidents }),
@@ -50,44 +53,15 @@ export default function IngestPage() {
 
       if (!response.body) throw new Error('No response body')
 
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        const text = decoder.decode(value)
-        const lines = text.split('\n').filter(Boolean)
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const event = JSON.parse(line.slice(6))
-
-              if (event.type === 'step') {
-                setStepStatuses((prev) => {
-                  const next = [...prev]
-                  if (event.stepIndex > 0) next[event.stepIndex - 1] = 'done'
-                  next[event.stepIndex] = 'active'
-                  return next
-                })
-              } else if (event.type === 'done') {
-                setStepStatuses(GENERATION_STEPS.map(() => 'done'))
-                // Store runbook in sessionStorage for the runbook page
-                sessionStorage.setItem('runbook', JSON.stringify(event.runbook))
-                sessionStorage.setItem('serviceData', JSON.stringify(serviceData))
-                // Small delay so user sees all steps complete
-                setTimeout(() => router.push('/runbook'), 600)
-              } else if (event.type === 'error') {
-                throw new Error(event.message)
-              }
-            } catch {
-              // Non-JSON line — ignore
-            }
-          }
-        }
-      }
+      setSample(response.headers.get('X-Runbook-Mode') === 'sample')
+      const runbook = await readRunbook(response.body, (index) => {
+        if (index < 0 || index >= GENERATION_STEPS.length) return
+        setStepStatuses(GENERATION_STEPS.map((_, i) => i < index ? 'done' : i === index ? 'active' : 'pending'))
+      })
+      sessionStorage.setItem('runbook', JSON.stringify(runbook))
+      sessionStorage.setItem('runbook-mode', response.headers.get('X-Runbook-Mode') ?? 'sample')
+      setStepStatuses(GENERATION_STEPS.map(() => 'done'))
+      router.push('/runbook')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Generation failed')
       setGenerating(false)
@@ -174,7 +148,7 @@ export default function IngestPage() {
                   color: 'var(--accent-red)',
                 }}
               >
-                ✗ {error}
+                <span role="alert">{error}</span> <Link href="/runbook" className="underline">Open runbook</Link>
               </div>
             )}
             <button
@@ -194,7 +168,7 @@ export default function IngestPage() {
               label,
               status: stepStatuses[i],
             }))}
-            isDemoMode={!process.env.NEXT_PUBLIC_HAS_API_KEY}
+            isDemoMode={sample}
           />
         )}
       </div>
