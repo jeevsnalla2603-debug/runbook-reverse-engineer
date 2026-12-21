@@ -42,7 +42,7 @@ export default function LandingPage() {
             style={{ background: 'var(--accent-red)' }}
           />
           <span className="mono text-xs" style={{ color: 'var(--accent-red)' }}>
-            SEV-1 · checkout-api · p99 latency 4.2s · error rate climbing
+            SEV-2 · checkout-api · p99 latency 4.2s · error rate climbing
           </span>
         </div>
 
@@ -77,7 +77,7 @@ export default function LandingPage() {
               color: '#0a0a0f',
             }}
           >
-            <span>▶</span>
+            <span aria-hidden="true">▶</span>
             Explore the runbook
           </Link>
           <Link
@@ -89,7 +89,7 @@ export default function LandingPage() {
               background: 'transparent',
             }}
           >
-            <span>↗</span>
+            <span aria-hidden="true">↗</span>
             Inspect the five incidents
           </Link>
         </div>
