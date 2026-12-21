@@ -1,3 +1,5 @@
+import service from '@/data/sample-service.json'
+import { MOCK_RUNBOOK } from '@/lib/mock-responses'
 import Link from 'next/link'
 
 export default function LandingPage() {
@@ -19,10 +21,10 @@ export default function LandingPage() {
             className="text-xs px-2 py-1 rounded mono"
             style={{ background: 'var(--bg-card)', color: 'var(--accent-yellow)', border: '1px solid var(--border)' }}
           >
-            DEMO MODE
+            SRE LAB
           </span>
           <a
-            href="https://github.com"
+            href="https://github.com/jeevsnalla2603-debug/runbook-reverse-engineer"
             className="text-sm"
             style={{ color: 'var(--text-secondary)' }}
           >
@@ -32,7 +34,7 @@ export default function LandingPage() {
       </nav>
 
       {/* Hero */}
-      <section className="max-w-5xl mx-auto px-8 pt-24 pb-16">
+      <section className="max-w-5xl mx-auto px-5 sm:px-8 pt-12 sm:pt-20 pb-16">
         {/* Status badge */}
         <div className="flex items-center gap-2 mb-8">
           <span
@@ -45,29 +47,30 @@ export default function LandingPage() {
         </div>
 
         <h1
-          className="text-5xl font-bold tracking-tight leading-tight mb-6"
+          className="text-4xl sm:text-5xl font-bold tracking-tight leading-tight mb-6"
           style={{ color: 'var(--text-primary)' }}
         >
-          Your postmortems are{' '}
-          <span style={{ color: 'var(--accent-green)' }}>rotting</span>.
-          <br />
-          Turn them into a runbook.
+          What do you check first<br />
+          <span style={{ color: 'var(--accent-green)' }}>when checkout fails?</span>
         </h1>
-
-        <p className="text-xl mb-4 max-w-2xl" style={{ color: 'var(--text-secondary)' }}>
-          Teams write careful postmortems after every incident. Then they sit in Confluence,
-          unread, until the senior engineer who wrote them leaves.
+        <p className="text-lg sm:text-xl mb-7 max-w-2xl leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+          Explore five checkout incidents as a diagnostic graph. Trace a command to its source, then work through a simulated outage and see where your investigation diverges.
         </p>
-        <p className="text-xl mb-12 max-w-2xl" style={{ color: 'var(--text-secondary)' }}>
-          <strong style={{ color: 'var(--text-primary)' }}>Runbook Reverse Engineer</strong> reads
-          your incident history and produces an interactive diagnostic decision tree — one your
-          new on-call can actually train against at 3am.
-        </p>
+        <div className="grid grid-cols-3 gap-2 mb-8 max-w-2xl">
+          {[
+            [service.incidents.length, 'Source incidents'],
+            [MOCK_RUNBOOK.nodes.length, 'Sample nodes'],
+            [MOCK_RUNBOOK.nodes.filter(node => node.parent_ids.length > 1).length, 'Shared steps'],
+          ].map(([value, label]) => <div key={label} className="rounded-lg border p-4" style={{ borderColor: 'var(--border)', background: 'var(--bg-card)' }}>
+            <p className="mono text-2xl font-semibold" style={{ color: 'var(--accent-green)' }}>{value}</p>
+            <p className="text-xs mt-2" style={{ color: 'var(--text-secondary)' }}>{label}</p>
+          </div>)}
+        </div>
 
         {/* CTAs */}
         <div className="flex flex-col sm:flex-row gap-4">
           <Link
-            href="/ingest"
+            href="/runbook"
             className="inline-flex items-center gap-2 px-6 py-3 rounded-lg font-semibold text-sm transition-all"
             style={{
               background: 'var(--accent-green)',
@@ -75,10 +78,10 @@ export default function LandingPage() {
             }}
           >
             <span>▶</span>
-            See it in action with sample service
+            Explore the runbook
           </Link>
           <Link
-            href="/ingest?mode=upload"
+            href="/ingest"
             className="inline-flex items-center gap-2 px-6 py-3 rounded-lg font-semibold text-sm border transition-all"
             style={{
               borderColor: 'var(--border-bright)',
@@ -86,8 +89,8 @@ export default function LandingPage() {
               background: 'transparent',
             }}
           >
-            <span>↑</span>
-            Upload your own postmortems
+            <span>↗</span>
+            Inspect the five incidents
           </Link>
         </div>
       </section>
@@ -107,7 +110,7 @@ export default function LandingPage() {
                 step: '01',
                 icon: '📄',
                 title: 'Ingest incident history',
-                desc: 'Paste postmortems or load a sample. The AI reads all of them simultaneously, looking for patterns — not just one incident.',
+                desc: 'Inspect the timelines and causes of five checkout incidents. Generate a new graph with a server key or explore the included example.',
                 color: 'var(--accent-blue)',
               },
               {
@@ -121,7 +124,7 @@ export default function LandingPage() {
                 step: '03',
                 icon: '🔥',
                 title: 'Run drills',
-                desc: 'Hit "Run a drill." A real-looking alert fires. Navigate the investigation. The AI plays your monitoring system — and debriefs you at the end.',
+                desc: 'Start a drill, choose an investigation step, and compare the route you took with the resolution.',
                 color: 'var(--accent-orange)',
               },
             ].map(({ step, icon, title, desc, color }) => (
