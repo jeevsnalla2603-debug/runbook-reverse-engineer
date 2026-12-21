@@ -21,7 +21,10 @@ try {
   await page.getByText('0 matching nodes').waitFor()
   await button('Reset').click()
   await button('Start drill').click()
-  await page.getByText(/Check pod health/).first().waitFor()
+  for (const step of [/Check pod health/, /Read crash logs/, /Check Redis connection count:/, /Scale down replicas/, /Reduce connection pool size/]) {
+    await page.getByRole('button', { name: step }).click()
+  }
+  await page.getByRole('button', { name: /Run another drill/ }).waitFor()
   const download = page.waitForEvent('download')
   await button('↓ Export MD').click()
   assert.match((await download).suggestedFilename(), /checkout-api[.]md$/)
