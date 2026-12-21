@@ -1,3 +1,4 @@
+import { validateRunbook } from '@/lib/validate-runbook'
 import { DEMO_MODE, getClient, MODEL } from '@/lib/anthropic'
 import { buildRunbookPrompt } from '@/lib/prompts'
 import { MOCK_RUNBOOK } from '@/lib/mock-responses'
@@ -89,7 +90,10 @@ export async function POST(request: Request) {
         // Parse the JSON response
         const jsonMatch = fullText.match(/\{[\s\S]*\}/)
         if (!jsonMatch) throw new Error('Model did not return valid JSON')
-        const runbook = JSON.parse(jsonMatch[0])
+        const runbook = validateRunbook(
+          JSON.parse(jsonMatch[0]),
+          incidents.map((incident) => incident.id),
+        )
 
         send({ type: 'done', runbook })
         controller.close()
